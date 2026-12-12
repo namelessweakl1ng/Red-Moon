@@ -29,4 +29,8 @@ UI-only redesign: compact divider list, reduced filtering chrome, flat navigatio
 
 Verified: eight existing Kotlin tests, Android app and instrumentation APK builds, lint with zero issues, signature/alignment and no-Internet manifest checks. No cryptographic/backend changes; the earlier core/JNI evidence remains applicable and was not represented as a new crypto-test run. Dark accent/surface contrast was measured6.81:1 (small text); primary/on-primary7.05:1. Code review findings about short-height search, contrast and independent Material rounded tokens were addressed and the Android checks rerun.
 
-References actually inspected and research limitations are recorded in `docs/superpowers/specs/2026-10-31-flat-ui-design.md`. No current store-rating claim is made. Actual phone visual, touch/IME and accessibility validation remains unrun here; OS-owned biometric/provider screens are not restyled.
+No current store-rating claim is made. Actual phone visual, touch/IME and accessibility validation remains unrun here; OS-owned biometric/provider screens are not restyled.
+
+## 2.2.0 fingerprint-only unlock
+
+The master password was replaced by fingerprint unlock with a recovery-key fallback. New Rust tests cover recovery-key generation/normalization, create-after-confirmation, recovery-key and fingerprint-key unlock, recovery-key rotation retiring old keys and stale fingerprint material, restore approved by session/fingerprint key/recovery key, legacy master-password vault and backup migration, and fingerprint- or recovery-key-confirmed deletion. Fingerprint enrollment, prompt cancellation, invalidation after adding a fingerprint, and the migration screens must still be verified on a real phone.

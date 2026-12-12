@@ -1,6 +1,7 @@
 pub mod crypto;
 pub mod error;
 pub mod model;
+pub mod recovery;
 pub use error::{Error, Result};
 pub mod api;
 pub mod generator;

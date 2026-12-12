@@ -2,6 +2,7 @@ package com.redmoon.vault.security
 
 import android.os.Build
 import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyPermanentlyInvalidatedException
 import android.security.keystore.KeyProperties
 import android.system.Os
 import android.util.AtomicFile
@@ -23,24 +24,25 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 
 /**
- * Auth-per-use biometric wrapping of a derived vault key. No master password is persisted.
- * AndroidKeyStore uses secure hardware when the device implementation supports it; this class does
- * not claim a hardware security level or fall back to device credentials.
+ * Fingerprint unlock. Red Moon has no master password: an auth-per-use Android Keystore key wraps
+ * the 32-byte vault key, and the vault's recovery key is the only other way in. AndroidKeyStore
+ * uses secure hardware when the device implementation supports it; this class does not claim a
+ * hardware security level or fall back to device credentials.
  *
  * All entry points run on the main thread. The caller MUST cancel on actual background, screen-off,
- * vault lock, password change and restore, and check its captured session epoch in isSessionCurrent
- * AND inside the native callbacks before dispatch. Do not blindly cancel in onPause: an OEM's
- * biometric prompt can pause its host. onStop must cancel. Export runs only after a successful
- * encryption CryptoObject prompt and must reauthenticate the master password in the native core.
- * Unlock must authenticate the current vault there. JVM password/JNI Base64 Strings cannot be
- * reliably wiped; byte buffers are wiped below.
+ * vault lock, recovery-key change and restore, and check its captured session epoch in
+ * isSessionCurrent AND inside the native callbacks before dispatch. Do not blindly cancel in
+ * onPause: an OEM's biometric prompt can pause its host. onStop must cancel. Export runs only
+ * after a successful encryption CryptoObject prompt on an unlocked vault. Unlock must authenticate
+ * the current vault in the native core. JNI Base64 Strings cannot be reliably wiped; byte buffers
+ * are wiped below.
  */
 class BiometricVault(
     private val activity: FragmentActivity,
-    private val exportKey: suspend (String) -> ByteArray,
-    private val unlockKey: suspend (ByteArray) -> Unit,
+    private val exportKey: suspend () -> ByteArray,
     private val onSuccess: () -> Unit,
     private val onError: (String) -> Unit,
+    private val onDeclined: () -> Unit,
     private val isSessionCurrent: () -> Boolean,
 ) {
     private val store = AtomicFile(File(activity.noBackupFilesDir, "biometric-key-v1.json"))
@@ -49,7 +51,6 @@ class BiometricVault(
     private var prompt: BiometricPrompt? = null
     private var job: Job? = null
     private var pendingAlias: String? = null
-    private var pendingPassword: String? = null
     var isAuthenticating: Boolean = false
         private set
 
@@ -66,10 +67,21 @@ class BiometricVault(
             false
         }
 
-    fun enroll(password: String) {
+    /**
+     * True when the stored fingerprint key was enrolled by a Red Moon version that still used a
+     * master password. Unlocking with it must be followed by a move to a recovery key.
+     */
+    fun legacyEnrollment(): Boolean =
+        try {
+            readEnvelope().version < BiometricEnvelope.VERSION
+        } catch (_: Exception) {
+            false
+        }
+
+    fun enroll() {
         cancel()
         if (!available()) {
-            fail()
+            onError(UNAVAILABLE)
             return
         }
         try {
@@ -86,6 +98,7 @@ class BiometricVault(
                     .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
                     .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
                     .setUserAuthenticationRequired(true)
+                    // A newly added fingerprint cannot open the vault; the recovery key re-enables.
                     .setInvalidatedByBiometricEnrollment(true)
             if (Build.VERSION.SDK_INT >= 30)
                 spec.setUserAuthenticationParameters(0, KeyProperties.AUTH_BIOMETRIC_STRONG)
@@ -97,18 +110,18 @@ class BiometricVault(
                     init(Cipher.ENCRYPT_MODE, key)
                     updateAAD(BiometricEnvelope.AAD)
                 }
-            pendingPassword = password
-            authenticate(cipher, enrolling = true, alias = alias)
+            authenticate(cipher, alias = alias, use = null)
         } catch (_: Exception) {
             cleanupPending()
             fail()
         }
     }
 
-    fun unlock() {
+    /** Releases the vault key with a fingerprint and hands it to [use] (unlock or confirmation). */
+    fun withKey(title: String, use: suspend (ByteArray) -> Unit) {
         cancel()
         if (!available()) {
-            fail()
+            onError(UNAVAILABLE)
             return
         }
         try {
@@ -121,27 +134,37 @@ class BiometricVault(
                 }
             authenticate(
                 cipher,
-                enrolling = false,
                 alias = envelope.alias,
                 wrapped = envelope.ciphertext,
+                title = title,
+                use = use,
+            )
+        } catch (_: KeyPermanentlyInvalidatedException) {
+            // Fingerprints on the phone changed. The old key can never be used again.
+            forget()
+            onError(
+                "The fingerprints on this phone changed, so fingerprint unlock was turned off. Unlock with your recovery key to turn it back on."
             )
         } catch (_: Exception) {
             fail()
         }
     }
 
+    /**
+     * Removes the stored fingerprint key, for example after the vault key changed. Silent: the
+     * caller refreshes its own state.
+     */
     fun disable() {
         cancel()
-        try {
-            store.delete()
-            // Includes orphaned keys left by interrupted enrollment, only in our namespace.
-            val aliases =
-                keyStore.aliases().toList().filter { it.startsWith(BiometricEnvelope.ALIAS_PREFIX) }
-            aliases.forEach { keyStore.deleteEntry(it) }
-            onSuccess()
-        } catch (_: Exception) {
-            fail()
-        }
+        runCatching { forget() }
+    }
+
+    private fun forget() {
+        store.delete()
+        // Includes orphaned keys left by interrupted enrollment, only in our namespace.
+        val aliases =
+            keyStore.aliases().toList().filter { it.startsWith(BiometricEnvelope.ALIAS_PREFIX) }
+        aliases.forEach { runCatching { keyStore.deleteEntry(it) } }
     }
 
     fun cancel() {
@@ -154,12 +177,15 @@ class BiometricVault(
         cleanupPending()
     }
 
+    /** [use] is null while enrolling: the cipher then wraps the exported vault key. */
     private fun authenticate(
         cipher: Cipher,
-        enrolling: Boolean,
         alias: String,
         wrapped: ByteArray? = null,
+        title: String = "Turn on fingerprint unlock",
+        use: (suspend (ByteArray) -> Unit)?,
     ) {
+        val enrolling = use == null
         val token = generation
         isAuthenticating = true
         var terminal = false
@@ -170,7 +196,13 @@ class BiometricVault(
                     terminal = true
                     isAuthenticating = false
                     cleanupPending()
-                    fail()
+                    if (
+                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
+                            errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
+                            errorCode == BiometricPrompt.ERROR_CANCELED
+                    )
+                        onDeclined()
+                    else fail()
                 }
 
                 override fun onAuthenticationFailed() {
@@ -199,15 +231,13 @@ class BiometricVault(
                         fail()
                         return
                     }
-                    val password = pendingPassword
-                    pendingPassword = null
                     job =
                         activity.lifecycleScope.launch {
                             var material: ByteArray? = null
                             try {
                                 if (!current(token)) return@launch
                                 material =
-                                    if (enrolling) exportKey(requireNotNull(password))
+                                    if (enrolling) exportKey()
                                     else authenticated.doFinal(requireNotNull(wrapped))
                                 require(material.size == 32)
                                 if (!current(token)) return@launch
@@ -226,13 +256,23 @@ class BiometricVault(
                                     if (previous != null && previous != alias)
                                         runCatching { keyStore.deleteEntry(previous) }
                                 } else {
-                                    unlockKey(material)
+                                    requireNotNull(use)(material)
                                 }
                                 if (current(token)) onSuccess()
                             } catch (e: CancellationException) {
                                 throw e
-                            } catch (_: Exception) {
-                                if (current(token)) fail()
+                            } catch (e: Exception) {
+                                if (current(token)) {
+                                    if (!enrolling && e.message?.contains(STALE) == true) {
+                                        // The vault key changed (new recovery key or restore).
+                                        runCatching { forget() }
+                                        onError(NO_LONGER_MATCHES)
+                                    } else
+                                        onError(
+                                            if (enrolling) ENROLL_FAILED
+                                            else e.message ?: GENERIC
+                                        )
+                                }
                             } finally {
                                 material?.fill(0)
                                 if (token == generation) cleanupPending()
@@ -243,10 +283,10 @@ class BiometricVault(
         prompt = BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), callback)
         val info =
             BiometricPrompt.PromptInfo.Builder()
-                .setTitle(if (enrolling) "Enable biometric unlock" else "Unlock Red Moon")
-                .setSubtitle("Authenticate with a strong biometric")
+                .setTitle(title)
+                .setSubtitle("Touch the fingerprint sensor")
                 .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-                .setNegativeButtonText("Use master password")
+                .setNegativeButtonText(if (enrolling) "Not now" else "Use recovery key")
                 .build()
         prompt!!.authenticate(info, BiometricPrompt.CryptoObject(cipher))
     }
@@ -257,16 +297,13 @@ class BiometricVault(
             activity.lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
 
     private fun cleanupPending() {
-        pendingPassword = null
         pendingAlias?.let { runCatching { keyStore.deleteEntry(it) } }
         pendingAlias = null
     }
 
     private fun fail() {
         isAuthenticating = false
-        onError(
-            "Biometric unlock is unavailable or was cancelled. Use your master password. You can enable biometrics again after unlocking."
-        )
+        onError(GENERIC)
     }
 
     private fun readEnvelope(): BiometricEnvelope =
@@ -293,5 +330,16 @@ class BiometricVault(
             store.failWrite(output)
             throw e
         }
+    }
+
+    companion object {
+        const val GENERIC = "Fingerprint didn't work. Try again, or use your recovery key."
+        const val ENROLL_FAILED = "Couldn't turn on fingerprint unlock. Try again."
+        const val NO_LONGER_MATCHES =
+            "Fingerprint unlock no longer matches this vault and was turned off. Unlock with your recovery key to turn it back on."
+        /** Native error marker for a fingerprint key that does not open the current vault. */
+        const val STALE = "stale fingerprint key"
+        const val UNAVAILABLE =
+            "No fingerprint is set up on this phone. Add one in Android Settings › Security, then try again."
     }
 }

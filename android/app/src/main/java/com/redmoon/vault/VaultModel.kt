@@ -12,6 +12,8 @@ import java.io.File
 import kotlinx.coroutines.*
 import org.json.JSONObject
 
+private const val NO_WRAP = android.util.Base64.NO_WRAP
+
 class VaultModel(application: Application) : AndroidViewModel(application) {
     private val worker = NativeVault.dispatcher
     private var navigationEpoch = 0L
@@ -56,27 +58,106 @@ class VaultModel(application: Application) : AndroidViewModel(application) {
     var password by mutableStateOf("")
     var notes by mutableStateOf("")
     var restoreReport by mutableStateOf("")
+    /** True when the restored backup used a master password and must move to a recovery key. */
+    var restoreLegacy = false
     var pendingBackup: ByteArray? = null
     var pendingRestore: ByteArray? = null
     var onCredentialsChanged: () -> Unit = {}
+
+    /** A recovery key being shown once, before it is committed. Never persisted by the app. */
+    var recoveryKey by mutableStateOf("")
+        private set
+
+    /** "create", "rotate" or "migrate" (moving a master-password vault to a recovery key). */
+    var recoveryMode by mutableStateOf("")
+        private set
+
+    /** The user chose to type the recovery key instead of using a fingerprint. */
+    var recoveryEntry by mutableStateOf(false)
 
     fun reportError(message: String) {
         error = message
     }
 
-    suspend fun exportBiometricKey(password: String, expectedEpoch: Long): ByteArray {
-        check(uiEpoch == expectedEpoch && unlocked) {
-            "Session changed. Unlock with your master password."
+    /** Shows a new vault's recovery key. Nothing is written until [confirmRecoveryKey]. */
+    fun startCreate() =
+        run(JSONObject().put("action", "create")) { showRecoveryKey(it, "create") }
+
+    /** Shows a replacement recovery key for the unlocked vault. */
+    fun startRecoveryKey(migrating: Boolean) =
+        run(JSONObject().put("action", "recovery_key_new")) {
+            showRecoveryKey(it, if (migrating) "migrate" else "rotate")
         }
-        val response =
-            withContext(worker) {
-                native(JSONObject().put("action", "biometric_enroll").put("password", password))
+
+    private fun showRecoveryKey(response: JSONObject, mode: String) {
+        recoveryKey = response.getJSONObject("ok").getString("recovery_key")
+        recoveryMode = mode
+        screen = "RecoveryKey"
+    }
+
+    fun confirmRecoveryKey() =
+        run(
+            JSONObject()
+                .put(
+                    "action",
+                    if (recoveryMode == "create") "create_confirm" else "recovery_key_confirm",
+                )
+        ) {
+            recoveryKey = ""
+            recoveryMode = ""
+            screen = "SetupFingerprint"
+        }
+
+    fun leaveRecoveryKey() {
+        val creating = recoveryMode == "create"
+        recoveryKey = ""
+        recoveryMode = ""
+        if (creating) lock() else screen = "Vault"
+    }
+
+    /**
+     * Opens the vault with a recovery key, or once with an old master password. A master password
+     * immediately leads to a new recovery key, which replaces it once the user confirms.
+     */
+    fun unlockWithRecoveryKey(secret: String, fingerprintEnabled: Boolean, done: () -> Unit) {
+        if (busy) return
+        val generation = epoch
+        busy = true
+        error = ""
+        viewModelScope.launch {
+            try {
+                val result =
+                    withContext(worker) {
+                        native(JSONObject().put("action", "unlock").put("recovery_key", secret))
+                    }
+                done()
+                val legacy = result.getJSONObject("ok").optBoolean("legacy")
+                val replacement =
+                    if (legacy)
+                        withContext(worker) {
+                            native(JSONObject().put("action", "recovery_key_new"))
+                        }
+                    else null
+                if (epoch != generation) return@launch
+                refresh()
+                recoveryEntry = false
+                when {
+                    replacement != null -> showRecoveryKey(replacement, "migrate")
+                    !fingerprintEnabled -> screen = "SetupFingerprint"
+                    else -> screen = "Vault"
+                }
+            } catch (e: Exception) {
+                if (epoch == generation) error = e.message ?: "Unlock failed"
+            } finally {
+                busy = false
             }
-        val key =
-            android.util.Base64.decode(
-                response.getJSONObject("ok").getString("key"),
-                android.util.Base64.NO_WRAP,
-            )
+        }
+    }
+
+    suspend fun exportBiometricKey(expectedEpoch: Long): ByteArray {
+        check(uiEpoch == expectedEpoch && unlocked) { "Session changed. Unlock again." }
+        val response = withContext(worker) { native(JSONObject().put("action", "biometric_key")) }
+        val key = decode(response.getJSONObject("ok").getString("key"))
         if (uiEpoch != expectedEpoch) {
             key.fill(0)
             throw IllegalStateException("Session changed")
@@ -88,20 +169,55 @@ class VaultModel(application: Application) : AndroidViewModel(application) {
         check(uiEpoch == expectedEpoch) { "Session changed" }
         try {
             withContext(worker) {
-                native(
-                    JSONObject()
-                        .put("action", "biometric_unlock")
-                        .put(
-                            "key",
-                            android.util.Base64.encodeToString(key, android.util.Base64.NO_WRAP),
-                        )
-                )
+                native(JSONObject().put("action", "biometric_unlock").put("key", encode(key)))
             }
             check(uiEpoch == expectedEpoch) { "Session changed" }
         } finally {
             if (uiEpoch != expectedEpoch) NativeVault.enqueueLock()
         }
     }
+
+    /** Deletes the active vault after a fingerprint released its key. */
+    suspend fun deleteVaultWithKey(key: ByteArray, expectedEpoch: Long) {
+        check(uiEpoch == expectedEpoch && unlocked) { "Session changed" }
+        withContext(worker) {
+            native(JSONObject().put("action", "delete_vault").put("key", encode(key)))
+        }
+        onCredentialsChanged()
+        lock()
+    }
+
+    /** Restores [pendingRestore], approving replacement of the current vault by fingerprint. */
+    suspend fun restoreWithKey(backupSecret: String, key: ByteArray, expectedEpoch: Long) {
+        check(uiEpoch == expectedEpoch) { "Session changed" }
+        val bytes = pendingRestore ?: throw IllegalStateException("No backup selected")
+        val response =
+            withContext(worker) {
+                native(
+                    JSONObject()
+                        .put("action", "restore")
+                        .put("data", android.util.Base64.encodeToString(bytes, NO_WRAP))
+                        .put("recovery_key", backupSecret)
+                        .put("current_key", encode(key))
+                )
+            }
+        check(uiEpoch == expectedEpoch) { "Session changed" }
+        finishRestore(response)
+        refresh()
+        onCredentialsChanged()
+    }
+
+    fun finishRestore(response: JSONObject) {
+        val ok = response.getJSONObject("ok")
+        pendingRestore = null
+        restoreLegacy = ok.optBoolean("legacy")
+        restoreReport =
+            "Restore complete. ${ok.optInt("record_count")} items restored."
+    }
+
+    private fun encode(key: ByteArray) = android.util.Base64.encodeToString(key, NO_WRAP)
+
+    private fun decode(text: String) = android.util.Base64.decode(text, NO_WRAP)
 
     private val clipboard = application.getSystemService(ClipboardManager::class.java)
     private var clipboardToken = 0L
@@ -166,6 +282,9 @@ class VaultModel(application: Application) : AndroidViewModel(application) {
         selected = null
         password = ""
         notes = ""
+        recoveryKey = ""
+        recoveryMode = ""
+        recoveryEntry = false
         screen = "Vault"
         try {
             clearOwnedClipboard()
@@ -207,7 +326,7 @@ class VaultModel(application: Application) : AndroidViewModel(application) {
                 val result = withContext(worker) { native(request) }
                 if (
                     request.optString("action") in
-                        listOf("change_password", "restore", "delete_vault")
+                        listOf("create_confirm", "recovery_key_confirm", "restore", "delete_vault")
                 )
                     onCredentialsChanged()
                 if (epoch == generation) {

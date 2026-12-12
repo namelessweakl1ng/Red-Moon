@@ -22,18 +22,17 @@ class NativeVaultTest {
             JSONObject(
                 NativeVault.request(request, android.os.SystemClock.elapsedRealtime() / 1000)
             )
-        assertFalse(
-            call("""{"action":"create","password":"long instrumentation passphrase"}""")
-                .has("error")
-        )
+        val recoveryKey =
+            call("""{"action":"create"}""").getJSONObject("ok").getString("recovery_key")
+        assertFalse(call("""{"action":"create_confirm"}""").has("error"))
         assertTrue(
             call("""{"action":"list"}""").getJSONObject("ok").getJSONArray("entries").length() == 0
         )
         call("""{"action":"lock"}""")
         assertTrue(call("""{"action":"list"}""").has("error"))
-        assertTrue(call("""{"action":"unlock","password":"wrong"}""").has("error"))
+        assertTrue(call("""{"action":"unlock","recovery_key":"wrong"}""").has("error"))
         assertFalse(
-            call("""{"action":"unlock","password":"long instrumentation passphrase"}""")
+            call(JSONObject().put("action", "unlock").put("recovery_key", recoveryKey).toString())
                 .has("error")
         )
         call("""{"action":"lock"}""")

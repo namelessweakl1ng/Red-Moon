@@ -1,6 +1,7 @@
 use crate::{
     crypto::{self, UnlockedVault},
     model::{Category, Document, Entry, Record, Settings},
+    recovery,
     storage::{self, Storage},
     Error, Result,
 };
@@ -9,6 +10,33 @@ use std::{
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
 };
+/// How the current vault approves being replaced by a restore.
+pub enum Authorization<'a> {
+    /// No current vault approval was given.
+    None,
+    /// The running session is unlocked (for example by fingerprint).
+    Unlocked,
+    /// The current vault's recovery key, or a legacy master password.
+    Secret(&'a str),
+    /// The current vault key, released by a fingerprint while the vault is locked.
+    Key(&'a [u8]),
+}
+/// Opens encrypted bytes with a recovery key or, for older files, the master password.
+/// Returns whether a recovery key was the secret that worked.
+fn decrypt_any(bytes: &[u8], input: &str) -> Result<(UnlockedVault, bool)> {
+    let mut last = Error::Authentication;
+    for (secret, is_recovery_key) in recovery::candidates(input) {
+        match crypto::decrypt(bytes, &secret) {
+            Ok(v) => return Ok((v, is_recovery_key)),
+            Err(Error::Format) => return Err(Error::Format),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+fn same_key(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |d, (x, y)| d | (x ^ y)) == 0
+}
 pub struct VaultService {
     storage: Storage,
     unlocked: Option<UnlockedVault>,
@@ -106,6 +134,97 @@ impl VaultService {
         let v = crypto::decrypt_with_key(&self.storage.read()?, key)?;
         self.unlocked = Some(v);
         Ok(())
+    }
+    /// Unlocks with a recovery key, or with the master password of a vault created before
+    /// recovery keys existed. Returns true when a recovery key was used; false means the caller
+    /// should move the vault to a recovery key.
+    pub fn unlock_recovery(&mut self, input: &str) -> Result<bool> {
+        self.lock();
+        let (v, is_recovery_key) = decrypt_any(&self.storage.read()?, input)?;
+        self.unlocked = Some(v);
+        Ok(is_recovery_key)
+    }
+    /// The unlocked vault key, after confirming it still authenticates the file on disk. Used to
+    /// wrap the key for fingerprint unlock; the caller's fingerprint prompt gates the export.
+    pub fn current_key(&self) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let current = self.unlocked.as_ref().ok_or(Error::Locked)?;
+        crypto::decrypt_with_key(&self.storage.read()?, &*current.key)?;
+        Ok(zeroize::Zeroizing::new(current.key.to_vec()))
+    }
+    /// Checks that a fingerprint-released key is this unlocked vault's key.
+    fn verify_key(&self, key: &[u8]) -> Result<()> {
+        let current = self.unlocked.as_ref().ok_or(Error::Locked)?;
+        if !same_key(key, &*current.key) {
+            return Err(Error::Authentication);
+        }
+        crypto::decrypt_with_key(&self.storage.read()?, key)?;
+        Ok(())
+    }
+    /// Re-encrypts the unlocked vault under a new secret (a new recovery key). Older backups keep
+    /// opening with the secret they were made with.
+    pub fn rekey(&mut self, new: &SecretString) -> Result<()> {
+        let current = self.unlocked.as_ref().ok_or(Error::Locked)?;
+        crypto::decrypt_with_key(&self.storage.read()?, &*current.key)?;
+        let v = crypto::create(self.document()?, new)?;
+        self.commit_vault(v)
+    }
+    fn commit_vault(&mut self, v: UnlockedVault) -> Result<()> {
+        let bytes = crypto::encrypt(&v.document, &v.key, &v.header)?;
+        crypto::decrypt_with_key(&bytes, &*v.key)?;
+        self.preserve_v1()?;
+        if let Err(e) = self.commit_verified(&bytes, &*v.key) {
+            if matches!(e, Error::Uncertain) {
+                self.lock();
+            }
+            return Err(e);
+        }
+        self.unlocked = Some(v);
+        Ok(())
+    }
+    /// Deletes the active vault after a fingerprint released its key.
+    pub fn delete_vault_with_key(&mut self, key: &[u8]) -> Result<()> {
+        self.verify_key(key)?;
+        std::fs::remove_file(self.storage.path())?;
+        self.lock();
+        Ok(())
+    }
+    /// Deletes the active vault after its recovery key (or legacy master password) was entered.
+    pub fn delete_vault_recovery(&mut self, input: &str) -> Result<()> {
+        self.document()?;
+        decrypt_any(&self.storage.read()?, input)?;
+        std::fs::remove_file(self.storage.path())?;
+        self.lock();
+        Ok(())
+    }
+    /// Restores an encrypted backup opened with its recovery key or legacy master password.
+    /// Returns true when the backup used a recovery key; false means it used a master password
+    /// and the caller should move the restored vault to a recovery key.
+    pub fn restore_with(
+        &mut self,
+        src: &Path,
+        backup_secret: &str,
+        current: Authorization<'_>,
+    ) -> Result<bool> {
+        let bytes = storage::read_bounded(src)?;
+        let (v, is_recovery_key) = decrypt_any(&bytes, backup_secret)?;
+        if self.exists() {
+            match current {
+                Authorization::Unlocked => {
+                    self.current_key()?;
+                }
+                Authorization::Secret(s) => {
+                    decrypt_any(&self.storage.read()?, s)?;
+                }
+                Authorization::Key(key) => {
+                    crypto::decrypt_with_key(&self.storage.read()?, key)?;
+                }
+                Authorization::None => return Err(Error::Authentication),
+            }
+            self.storage.safety_copy()?;
+        }
+        // Re-encryption guarantees a fresh nonce even when restoring an old authenticated backup.
+        self.commit_vault(v)?;
+        Ok(is_recovery_key)
     }
     pub fn record(&self, id: &str) -> Result<Record> {
         let d = self.document()?;
@@ -280,17 +399,7 @@ impl VaultService {
         self.document()?;
         crypto::decrypt(&self.storage.read()?, old)?;
         let v = crypto::create(self.document()?, new)?;
-        let bytes = crypto::encrypt(&v.document, &v.key, &v.header)?;
-        crypto::decrypt_with_key(&bytes, &*v.key)?;
-        self.preserve_v1()?;
-        if let Err(e) = self.commit_verified(&bytes, &*v.key) {
-            if matches!(e, Error::Uncertain) {
-                self.lock();
-            }
-            return Err(e);
-        }
-        self.unlocked = Some(v);
-        Ok(())
+        self.commit_vault(v)
     }
     pub fn backup_snapshot(&self) -> Result<Vec<u8>> {
         let v = self.unlocked.as_ref().ok_or(Error::Locked)?;
@@ -313,16 +422,6 @@ impl VaultService {
             self.storage.safety_copy()?;
         }
         // Re-encryption guarantees a fresh nonce even when restoring an old authenticated backup.
-        let bytes = crypto::encrypt(&v.document, &v.key, &v.header)?;
-        crypto::decrypt_with_key(&bytes, &*v.key)?;
-        self.preserve_v1()?;
-        if let Err(e) = self.commit_verified(&bytes, &*v.key) {
-            if matches!(e, Error::Uncertain) {
-                self.lock();
-            }
-            return Err(e);
-        }
-        self.unlocked = Some(v);
-        Ok(())
+        self.commit_vault(v)
     }
 }

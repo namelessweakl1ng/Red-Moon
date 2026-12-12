@@ -10,23 +10,14 @@ import com.redmoon.vault.VaultModel
 import org.json.JSONObject
 
 @Composable
-@Suppress("UNUSED_PARAMETER")
 internal fun SettingsScreen(
     v: VaultModel,
-    backup: () -> Unit,
-    restore: () -> Unit,
-    enrollBiometrics: (String) -> Unit,
-    disableBiometrics: () -> Unit,
+    enrollBiometrics: () -> Unit,
+    deleteWithFingerprint: () -> Unit,
     biometricEnabled: Boolean,
-    backupStatus: String,
 ) {
-    var current by remember { mutableStateOf("") }
-    var new by remember { mutableStateOf("") }
-    var confirm by remember { mutableStateOf("") }
-    var biometricPassword by remember { mutableStateOf("") }
-    var deletePassword by remember { mutableStateOf("") }
+    var deleteKey by remember { mutableStateOf("") }
     var deleting by remember { mutableStateOf(false) }
-    var changed by remember { mutableStateOf(false) }
     val settings = v.snapshot.optJSONObject("settings") ?: JSONObject()
     fun setting(key: String, value: Any) {
         v.run(
@@ -71,29 +62,14 @@ internal fun SettingsScreen(
             }
         }
         item {
-            Section("Biometric unlock")
+            Section("Fingerprint unlock")
             Text(
-                "Use your device biometrics after setting up with your master password.",
+                if (biometricEnabled) "On. Red Moon opens with your fingerprint."
+                else "Off. Red Moon asks for your recovery key each time.",
                 style = MaterialTheme.typography.bodySmall,
             )
-            if (biometricEnabled)
-                OutlinedButton(onClick = disableBiometrics, enabled = !v.busy) {
-                    Text("Disable biometric unlock")
-                }
-            else {
-                Field("Master password for biometric setup", biometricPassword, true) {
-                    biometricPassword = it
-                }
-                TextButton(
-                    onClick = {
-                        val password = biometricPassword
-                        biometricPassword = ""
-                        enrollBiometrics(password)
-                    },
-                    enabled = !v.busy && biometricPassword.isNotEmpty(),
-                ) {
-                    Text("Set up biometric unlock")
-                }
+            OutlinedButton(onClick = enrollBiometrics, enabled = !v.busy) {
+                Text(if (biometricEnabled) "Set up fingerprint again" else "Turn on fingerprint unlock")
             }
         }
         item {
@@ -110,37 +86,24 @@ internal fun SettingsScreen(
             }
         }
         item {
-            Section("Change master password")
-            Field("Current master password", current, true) { current = it }
-            Spacer(Modifier.height(8.dp))
-            Field("New master password", new, true) { new = it }
-            Spacer(Modifier.height(8.dp))
-            Field("Confirm new password", confirm, true) { confirm = it }
+            Section("Recovery key")
             Text(
-                "Use at least 14 characters. Existing backups retain their original password.",
+                "Your recovery key opens the vault and its backups if your fingerprint can't. Lost it? Create a new one while you can still unlock. Backups made earlier keep opening with the key they were made with.",
                 style = MaterialTheme.typography.bodySmall,
-                modifier = Modifier.padding(vertical = 8.dp),
+                modifier = Modifier.padding(bottom = 8.dp),
             )
-            Primary(
-                "Change master password",
-                !v.busy &&
-                    current.isNotEmpty() &&
-                    new == confirm &&
-                    new.codePointCount(0, new.length) >= 14,
+            OutlinedButton(
+                onClick = { v.startRecoveryKey(migrating = false) },
+                enabled = !v.busy,
+                modifier = Modifier.fillMaxWidth(),
             ) {
-                v.run(request("change_password").put("current", current).put("new", new)) {
-                    current = ""
-                    new = ""
-                    confirm = ""
-                    changed = true
-                }
+                Text("Create a new recovery key")
             }
-            if (changed) Text("Master password changed.", color = MaterialTheme.colorScheme.primary)
         }
         item {
             Section("About your privacy")
             Text(
-                "Red Moon 2.1.0 · Argon2id + XChaCha20-Poly1305",
+                "Red Moon 2.2.0 · Fingerprint + recovery key · Argon2id + XChaCha20-Poly1305",
                 style = MaterialTheme.typography.labelMedium,
             )
             Text(
@@ -156,7 +119,7 @@ internal fun SettingsScreen(
         AlertDialog(
             onDismissRequest = {
                 deleting = false
-                deletePassword = ""
+                deleteKey = ""
             },
             title = { Text("Permanently delete vault?") },
             text = {
@@ -164,19 +127,36 @@ internal fun SettingsScreen(
                     Text(
                         "Deletes the active vault only. Encrypted backups and recovery safety copies are retained and must be removed separately. Export a backup first if you want to keep these records."
                     )
-                    Field("Master password", deletePassword, true) { deletePassword = it }
+                    if (biometricEnabled)
+                        OutlinedButton(
+                            onClick = {
+                                deleting = false
+                                deleteWithFingerprint()
+                            },
+                            enabled = !v.busy,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text("Confirm with fingerprint", color = MaterialTheme.colorScheme.error)
+                        }
+                    Field(
+                        if (biometricEnabled) "Or: recovery key" else "Recovery key",
+                        deleteKey,
+                        true,
+                    ) {
+                        deleteKey = it
+                    }
                 }
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        v.run(request("delete_vault").put("password", deletePassword)) {
-                            deletePassword = ""
+                        v.run(request("delete_vault").put("recovery_key", deleteKey.trim())) {
+                            deleteKey = ""
                             deleting = false
                             v.lock()
                         }
                     },
-                    enabled = !v.busy && deletePassword.isNotEmpty(),
+                    enabled = !v.busy && deleteKey.isNotBlank(),
                 ) {
                     Text("Delete vault", color = MaterialTheme.colorScheme.error)
                 }
@@ -185,7 +165,7 @@ internal fun SettingsScreen(
                 TextButton(
                     onClick = {
                         deleting = false
-                        deletePassword = ""
+                        deleteKey = ""
                     }
                 ) {
                     Text("Cancel")
