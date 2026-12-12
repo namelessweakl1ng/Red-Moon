@@ -24,6 +24,7 @@ import com.redmoon.vault.ui.RedMoonApp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -35,6 +36,8 @@ class MainActivity : FragmentActivity() {
     private var biometricAvailable by mutableStateOf(false)
     private var backupStatus by mutableStateOf("")
     private var biometricEpoch = -1L
+    /** At most one queued unlock prompt: a lock can be requested by onPause and onStop. */
+    private var unlockPrompt: Job? = null
     private val screenOff =
         object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
@@ -134,7 +137,8 @@ class MainActivity : FragmentActivity() {
                 },
                 restore = { importPicker.launch(arrayOf("application/octet-stream", "*/*")) },
                 biometricUnlock = {
-                    lifecycleScope.launch {
+                    unlockPrompt?.cancel()
+                    unlockPrompt = lifecycleScope.launch {
                         // Never raise the prompt over a paused or backgrounded activity.
                         lifecycle.withResumed {
                             biometricEpoch = vault.uiEpoch

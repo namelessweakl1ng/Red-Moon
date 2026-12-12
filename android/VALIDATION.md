@@ -33,4 +33,14 @@ No current store-rating claim is made. Actual phone visual, touch/IME and access
 
 ## 2.2.0 fingerprint-only unlock
 
-The master password was replaced by fingerprint unlock with a recovery-key fallback. New Rust tests cover recovery-key generation/normalization, create-after-confirmation, recovery-key and fingerprint-key unlock, recovery-key rotation retiring old keys and stale fingerprint material, restore approved by session/fingerprint key/recovery key, legacy master-password vault and backup migration, and fingerprint- or recovery-key-confirmed deletion. Fingerprint enrollment, prompt cancellation, invalidation after adding a fingerprint, and the migration screens must still be verified on a real phone.
+The master password was replaced by fingerprint unlock with a recovery-key fallback.
+
+Verified on Windows (2026-12-12):
+
+- Rust: all core and bridge tests pass, including new coverage for recovery-key generation/normalization, create-after-confirmation, recovery-key and fingerprint-key unlock, recovery-key rotation retiring old keys and stale fingerprint material, restore approved by session/fingerprint key/recovery key, legacy master-password vault and backup migration, and fingerprint- or recovery-key-confirmed deletion. The whole workspace (including desktop) compiles. The host JNI smoke test passes.
+- Android: `assembleDebug`, 8 unit tests, `lintDebug` (9 warnings, all dependency-version/target-API notices) and 4 instrumentation tests pass on an Android 16 x86_64 emulator.
+- End to end on the emulator with a simulated fingerprint: create vault → recovery key → fingerprint setup; automatic prompt and fingerprint unlock after lock, after Home/return and after a fresh start; wrong finger rejected; **Use recovery key**; recovery key typed in lower case without hyphens; new recovery key (old key rejected, new key accepted, fingerprint re-enrolled); adding a second phone fingerprint turns fingerprint unlock off with an explanation and the recovery key re-enables it; a stale fingerprint key for a replaced vault is detected and retired; a master-password vault (`legacy-v1.rm`) opens once with its password, shows "Master password retired", keeps its record, then rejects the old password and accepts the new recovery key; vault deletion confirmed by fingerprint.
+
+Emulator testing found and fixed two defects: associated data was added to the auth-per-use Keystore cipher before the fingerprint authenticated it (keystore2 rejects this with `KEY_USER_NOT_AUTHENTICATED`, so enrollment and unlock could never succeed; this predates 2.2), and a lock from both onPause and onStop queued two automatic prompts whose cancellation was misread as choosing the recovery key.
+
+Not verified: a physical phone (including the Samsung M31), OEM prompt overlays, document-provider backup/restore through the UI, and Android versions other than 16.

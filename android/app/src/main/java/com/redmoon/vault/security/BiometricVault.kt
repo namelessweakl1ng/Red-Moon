@@ -106,10 +106,7 @@ class BiometricVault(
             generator.init(spec.build())
             val key = generator.generateKey()
             val cipher =
-                Cipher.getInstance("AES/GCM/NoPadding").apply {
-                    init(Cipher.ENCRYPT_MODE, key)
-                    updateAAD(BiometricEnvelope.AAD)
-                }
+                Cipher.getInstance("AES/GCM/NoPadding").apply { init(Cipher.ENCRYPT_MODE, key) }
             authenticate(cipher, alias = alias, use = null)
         } catch (_: Exception) {
             cleanupPending()
@@ -130,7 +127,6 @@ class BiometricVault(
             val cipher =
                 Cipher.getInstance("AES/GCM/NoPadding").apply {
                     init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(128, envelope.iv))
-                    updateAAD(BiometricEnvelope.AAD)
                 }
             authenticate(
                 cipher,
@@ -196,13 +192,14 @@ class BiometricVault(
                     terminal = true
                     isAuthenticating = false
                     cleanupPending()
-                    if (
-                        errorCode == BiometricPrompt.ERROR_NEGATIVE_BUTTON ||
-                            errorCode == BiometricPrompt.ERROR_USER_CANCELED ||
-                            errorCode == BiometricPrompt.ERROR_CANCELED
-                    )
-                        onDeclined()
-                    else fail()
+                    when (errorCode) {
+                        // The user chose the recovery key, or dismissed the prompt.
+                        BiometricPrompt.ERROR_NEGATIVE_BUTTON,
+                        BiometricPrompt.ERROR_USER_CANCELED -> onDeclined()
+                        // The system cancelled it (app backgrounded, sensor busy): not a choice.
+                        BiometricPrompt.ERROR_CANCELED -> {}
+                        else -> fail()
+                    }
                 }
 
                 override fun onAuthenticationFailed() {
@@ -236,6 +233,9 @@ class BiometricVault(
                             var material: ByteArray? = null
                             try {
                                 if (!current(token)) return@launch
+                                // An auth-per-use key accepts no operation, associated data
+                                // included, until the fingerprint has authenticated the cipher.
+                                authenticated.updateAAD(BiometricEnvelope.AAD)
                                 material =
                                     if (enrolling) exportKey()
                                     else authenticated.doFinal(requireNotNull(wrapped))
