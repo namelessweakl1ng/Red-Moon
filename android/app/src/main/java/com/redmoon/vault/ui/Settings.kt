@@ -103,7 +103,7 @@ internal fun SettingsScreen(
         item {
             Section("About your privacy")
             Text(
-                "Red Moon 2.2.0 · Fingerprint + recovery key · Argon2id + XChaCha20-Poly1305",
+                "Red Moon 2.2.1 · Fingerprint + recovery key · Argon2id + XChaCha20-Poly1305",
                 style = MaterialTheme.typography.labelMedium,
             )
             Text(
