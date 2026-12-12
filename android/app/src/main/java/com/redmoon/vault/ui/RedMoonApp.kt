@@ -56,9 +56,11 @@ fun RedMoonApp(
     backup: () -> Unit,
     restore: () -> Unit,
     biometricUnlock: () -> Unit,
-    enrollBiometrics: (String) -> Unit,
-    disableBiometrics: () -> Unit,
+    enrollBiometrics: () -> Unit,
+    deleteWithFingerprint: () -> Unit,
+    restoreWithFingerprint: (String) -> Unit,
     biometricEnabled: Boolean,
+    biometricAvailable: Boolean,
     backupStatus: String,
 ) {
     val theme = v.snapshot.optJSONObject("settings")?.optString("theme", "dark") ?: "dark"
@@ -120,10 +122,17 @@ fun RedMoonApp(
     ) {
         Surface(Modifier.fillMaxSize(), color = colors.background) {
             key(v.uiEpoch, v.unlocked) {
-                BackHandler(enabled = v.unlocked || v.screen == "Restore") {
+                BackHandler(
+                    enabled = v.unlocked || v.screen == "Restore" || v.screen == "RecoveryKey"
+                ) {
                     if (v.screen == "Restore") {
                         v.pendingRestore = null
                         v.screen = "Vault"
+                    } else if (v.screen == "RecoveryKey") {
+                        if (!v.busy) v.leaveRecoveryKey()
+                    } else if (v.screen == "SetupFingerprint") {
+                        v.screen = "Vault"
+                        v.load()
                     } else if (v.screen == "BackupRecovery") {
                         v.screen = "Settings"
                     } else if (v.screen !in listOf("Vault", "Passwords")) {
@@ -141,8 +150,14 @@ fun RedMoonApp(
                             if (v.error.isNotBlank()) Text(v.error)
                         }
                     }
-                else if (v.screen == "Restore") RestoreScreen(v)
-                else if (!v.unlocked) AuthScreen(v, restore, biometricUnlock, biometricEnabled)
+                else if (v.screen == "Restore")
+                    RestoreScreen(v, biometricEnabled, restoreWithFingerprint)
+                else if (v.screen == "RecoveryKey" && v.recoveryKey.isNotEmpty())
+                    RecoveryKeyScreen(v)
+                else if (!v.unlocked)
+                    AuthScreen(v, restore, biometricUnlock, biometricEnabled, biometricAvailable)
+                else if (v.screen == "SetupFingerprint")
+                    FingerprintSetupScreen(v, enrollBiometrics, biometricAvailable)
                 else {
                     LaunchedEffect(v.unlocked) { v.load() }
                     val destination =
@@ -216,12 +231,9 @@ fun RedMoonApp(
                                 "Settings" ->
                                     SettingsScreen(
                                         v,
-                                        backup,
-                                        restore,
                                         enrollBiometrics,
-                                        disableBiometrics,
+                                        deleteWithFingerprint,
                                         biometricEnabled,
-                                        backupStatus,
                                     )
                                 "BackupRecovery" ->
                                     BackupRecoveryScreen(backup, restore, !v.busy, backupStatus)

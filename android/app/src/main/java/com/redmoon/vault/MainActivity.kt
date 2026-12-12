@@ -17,12 +17,14 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import com.redmoon.vault.backup.BackupCoordinator
 import com.redmoon.vault.security.BiometricVault
 import com.redmoon.vault.ui.RedMoonApp
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 
@@ -31,8 +33,11 @@ class MainActivity : FragmentActivity() {
     private lateinit var backupCoordinator: BackupCoordinator
     private lateinit var biometric: BiometricVault
     private var biometricEnabled by mutableStateOf(false)
+    private var biometricAvailable by mutableStateOf(false)
     private var backupStatus by mutableStateOf("")
     private var biometricEpoch = -1L
+    /** At most one queued unlock prompt: a lock can be requested by onPause and onStop. */
+    private var unlockPrompt: Job? = null
     private val screenOff =
         object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
@@ -79,22 +84,34 @@ class MainActivity : FragmentActivity() {
         biometric =
             BiometricVault(
                 this,
-                exportKey = { password -> vault.exportBiometricKey(password, biometricEpoch) },
-                unlockKey = { key -> vault.unlockBiometricKey(key, biometricEpoch) },
+                exportKey = { vault.exportBiometricKey(biometricEpoch) },
                 onSuccess = {
-                    biometricEnabled = biometric.enabled()
+                    refreshBiometrics()
                     lifecycleScope.launch {
                         vault.refresh()
-                        if (vault.unlocked) vault.load()
+                        when {
+                            !vault.unlocked -> {}
+                            // Unlocked with a key enrolled while Red Moon used a master password.
+                            biometric.legacyEnrollment() -> vault.startRecoveryKey(migrating = true)
+                            else -> {
+                                if (vault.screen == "SetupFingerprint") vault.screen = "Vault"
+                                vault.load()
+                            }
+                        }
                     }
                 },
-                onError = { vault.reportError(it) },
+                onError = {
+                    refreshBiometrics()
+                    vault.reportError(it)
+                    if (!vault.unlocked) vault.recoveryEntry = !biometricEnabled
+                },
+                onDeclined = { if (!vault.unlocked) vault.recoveryEntry = true },
                 isSessionCurrent = { vault.uiEpoch == biometricEpoch },
             )
-        biometricEnabled = biometric.enabled()
+        refreshBiometrics()
         vault.onCredentialsChanged = {
             biometric.disable()
-            biometricEnabled = false
+            refreshBiometrics()
         }
         ContextCompat.registerReceiver(
             this,
@@ -120,21 +137,51 @@ class MainActivity : FragmentActivity() {
                 },
                 restore = { importPicker.launch(arrayOf("application/octet-stream", "*/*")) },
                 biometricUnlock = {
-                    biometricEpoch = vault.uiEpoch
-                    biometric.unlock()
+                    unlockPrompt?.cancel()
+                    unlockPrompt = lifecycleScope.launch {
+                        // Never raise the prompt over a paused or backgrounded activity.
+                        lifecycle.withResumed {
+                            biometricEpoch = vault.uiEpoch
+                            vault.reportError("")
+                            biometric.withKey("Unlock Red Moon") { key ->
+                                vault.unlockBiometricKey(key, biometricEpoch)
+                            }
+                        }
+                    }
                 },
-                enrollBiometrics = { password ->
+                enrollBiometrics = {
                     biometricEpoch = vault.uiEpoch
-                    biometric.enroll(password)
+                    vault.reportError("")
+                    biometric.enroll()
                 },
-                disableBiometrics = {
-                    biometric.disable()
-                    biometricEnabled = false
+                deleteWithFingerprint = {
+                    biometricEpoch = vault.uiEpoch
+                    biometric.withKey("Delete your vault") { key ->
+                        vault.deleteVaultWithKey(key, biometricEpoch)
+                    }
+                },
+                restoreWithFingerprint = { secret ->
+                    biometricEpoch = vault.uiEpoch
+                    biometric.withKey("Replace your vault") { key ->
+                        vault.restoreWithKey(secret, key, biometricEpoch)
+                    }
                 },
                 biometricEnabled = biometricEnabled,
+                biometricAvailable = biometricAvailable,
                 backupStatus = backupStatus,
             )
         }
+    }
+
+    private fun refreshBiometrics() {
+        biometricEnabled = biometric.enabled()
+        biometricAvailable = biometric.available()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // The user may have added a fingerprint in Android Settings meanwhile.
+        if (::biometric.isInitialized) refreshBiometrics()
     }
 
     private fun secureBackground() {

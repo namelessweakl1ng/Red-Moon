@@ -40,11 +40,17 @@ internal fun BackupControls(
 }
 
 @Composable
-internal fun RestoreScreen(v: VaultModel) {
+internal fun RestoreScreen(
+    v: VaultModel,
+    biometricEnabled: Boolean,
+    restoreWithFingerprint: (String) -> Unit,
+) {
     var current by remember { mutableStateOf("") }
-    var password by remember { mutableStateOf("") }
+    var secret by remember { mutableStateOf("") }
     var confirmed by remember { mutableStateOf(false) }
     val report = v.restoreReport
+    // Replacing a locked existing vault needs its fingerprint or its own recovery key.
+    val needsApproval = v.exists && !v.unlocked
     Column(
         Modifier.safeDrawingPadding()
             .imePadding()
@@ -62,13 +68,17 @@ internal fun RestoreScreen(v: VaultModel) {
         if (report.isNotBlank()) {
             Text(report)
             Primary("Continue") {
-                v.screen = "Vault"
-                if (v.unlocked) v.load()
+                v.restoreReport = ""
+                if (v.restoreLegacy) v.startRecoveryKey(migrating = true)
+                else v.screen = "SetupFingerprint"
             }
             return@Column
         }
-        if (v.exists) Field("Current master password", current, true) { current = it }
-        Field("Backup master password", password, true) { password = it }
+        Field("Backup's recovery key", secret, true) { secret = it }
+        Text(
+            "Backups made before this update open with the master password used then.",
+            style = MaterialTheme.typography.bodySmall,
+        )
         Row {
             Checkbox(confirmed, { confirmed = it })
             Text(
@@ -76,38 +86,50 @@ internal fun RestoreScreen(v: VaultModel) {
                 modifier = Modifier.padding(top = 8.dp),
             )
         }
-        Primary(
-            "Validate and restore",
-            !v.busy && confirmed && password.isNotEmpty() && v.pendingRestore != null,
-        ) {
-            val bytes = v.pendingRestore ?: return@Primary
-            v.run(
-                request("restore")
-                    .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
-                    .put("password", password)
-                    .put("current", if (v.exists) current else JSONObject.NULL)
-            ) { response ->
-                current = ""
-                password = ""
-                v.pendingRestore = null
-                val ok = response.payload()
-                val count =
-                    when {
-                        ok.has("record_count") -> ok.optInt("record_count")
-                        ok.has("records") && ok.opt("records") is Number -> ok.optInt("records")
-                        ok.has("entries") && ok.opt("entries") is Number -> ok.optInt("entries")
-                        else -> -1
-                    }
-                v.restoreReport =
-                    if (count >= 0) "Restore complete. $count items restored."
-                    else "Restore complete. Your encrypted backup was validated and restored."
+        val ready = !v.busy && confirmed && secret.isNotEmpty() && v.pendingRestore != null
+        if (needsApproval && biometricEnabled)
+            Primary("Confirm with fingerprint and restore", ready) {
+                restoreWithFingerprint(secret)
             }
+        if (needsApproval)
+            Field("Or: current vault's recovery key", current, true) { current = it }
+        val byKey = !needsApproval || current.isNotEmpty()
+        val restoreButton: @Composable () -> Unit = {
+            Text(if (needsApproval) "Restore with recovery key" else "Validate and restore")
         }
+        val restoreAction = {
+            val bytes = v.pendingRestore
+            if (bytes != null)
+                v.run(
+                    request("restore")
+                        .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
+                        .put("recovery_key", secret)
+                        .put("current", if (needsApproval) current else JSONObject.NULL)
+                ) { response ->
+                    current = ""
+                    secret = ""
+                    v.finishRestore(response)
+                }
+        }
+        if (needsApproval && biometricEnabled)
+            OutlinedButton(
+                onClick = restoreAction,
+                enabled = ready && byKey,
+                modifier = Modifier.fillMaxWidth(),
+                content = { restoreButton() },
+            )
+        else
+            Button(
+                onClick = restoreAction,
+                enabled = ready && byKey,
+                modifier = Modifier.fillMaxWidth().heightIn(min = 52.dp),
+                content = { restoreButton() },
+            )
         TextButton(
             onClick = {
                 v.pendingRestore = null
                 current = ""
-                password = ""
+                secret = ""
                 v.screen = "Vault"
             },
             modifier = Modifier.fillMaxWidth(),
@@ -138,10 +160,10 @@ internal fun BackupRecoveryScreen(
             Column(Modifier.padding(18.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("Recover on a new phone", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Install Red Moon, choose Restore existing vault, select your encrypted .rm backup and enter that backup's master password. Your old phone and biometric keys are not required."
+                    "Install Red Moon, choose Restore encrypted backup, select your .rm backup and enter that backup's recovery key. Your old phone and its fingerprint key are not required. Then turn on fingerprint unlock on the new phone."
                 )
                 Text(
-                    "Old backups keep their old password after a password change. A forgotten master password cannot be reset. Keep a separately verified copy before replacing or uninstalling the app."
+                    "A backup keeps opening with the recovery key it was made with, even after you create a new one. A lost recovery key cannot be reset. Keep a separately verified copy before replacing or uninstalling the app."
                 )
                 Text(
                     "Google Drive saves require its document provider and connectivity. Local providers work offline. A provider write or read-back is not proof of cloud synchronization.",

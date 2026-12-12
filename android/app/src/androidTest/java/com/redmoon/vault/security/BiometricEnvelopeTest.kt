@@ -13,12 +13,19 @@ class BiometricEnvelopeTest {
         assertEquals(value.alias, decoded.alias)
         assertArrayEquals(value.iv, decoded.iv)
         assertArrayEquals(value.ciphertext, decoded.ciphertext)
+        assertEquals(BiometricEnvelope.VERSION, decoded.version)
+    }
+
+    @Test fun masterPasswordEraEnvelopeIsRecognised() {
+        val valid = BiometricEnvelope("redmoon.biometric.test", ByteArray(12), ByteArray(48)).encode()
+        val json = org.json.JSONObject(String(valid, Charsets.UTF_8)).put("version", 1)
+        assertEquals(1, BiometricEnvelope.decode(json.toString().toByteArray()).version)
     }
 
     @Test fun rejectsUnknownVersionAndMalformedLengths() {
         val valid = BiometricEnvelope("redmoon.biometric.test", ByteArray(12), ByteArray(48)).encode()
         val json = org.json.JSONObject(String(valid, Charsets.UTF_8))
-        json.put("version", 2)
+        json.put("version", BiometricEnvelope.VERSION + 1)
         assertThrows(IllegalArgumentException::class.java) { BiometricEnvelope.decode(json.toString().toByteArray()) }
         assertThrows(IllegalArgumentException::class.java) { BiometricEnvelope("redmoon.biometric.test", ByteArray(0), ByteArray(48)).encode() }
         assertThrows(IllegalArgumentException::class.java) { BiometricEnvelope.decode(ByteArray(20_000)) }
