@@ -86,14 +86,14 @@ internal fun RestoreScreen(
                 modifier = Modifier.padding(top = 8.dp),
             )
         }
-        val ready = !v.busy && confirmed && secret.isNotBlank() && v.pendingRestore != null
+        val ready = !v.busy && confirmed && secret.isNotEmpty() && v.pendingRestore != null
         if (needsApproval && biometricEnabled)
             Primary("Confirm with fingerprint and restore", ready) {
-                restoreWithFingerprint(secret.trim())
+                restoreWithFingerprint(secret)
             }
         if (needsApproval)
             Field("Or: current vault's recovery key", current, true) { current = it }
-        val byKey = !needsApproval || current.isNotBlank()
+        val byKey = !needsApproval || current.isNotEmpty()
         val restoreButton: @Composable () -> Unit = {
             Text(if (needsApproval) "Restore with recovery key" else "Validate and restore")
         }
@@ -103,8 +103,8 @@ internal fun RestoreScreen(
                 v.run(
                     request("restore")
                         .put("data", Base64.encodeToString(bytes, Base64.NO_WRAP))
-                        .put("recovery_key", secret.trim())
-                        .put("current", if (needsApproval) current.trim() else JSONObject.NULL)
+                        .put("recovery_key", secret)
+                        .put("current", if (needsApproval) current else JSONObject.NULL)
                 ) { response ->
                     current = ""
                     secret = ""

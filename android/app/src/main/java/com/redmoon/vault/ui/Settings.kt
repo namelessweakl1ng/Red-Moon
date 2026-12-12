@@ -150,13 +150,13 @@ internal fun SettingsScreen(
             confirmButton = {
                 TextButton(
                     onClick = {
-                        v.run(request("delete_vault").put("recovery_key", deleteKey.trim())) {
+                        v.run(request("delete_vault").put("recovery_key", deleteKey)) {
                             deleteKey = ""
                             deleting = false
                             v.lock()
                         }
                     },
-                    enabled = !v.busy && deleteKey.isNotBlank(),
+                    enabled = !v.busy && deleteKey.isNotEmpty(),
                 ) {
                     Text("Delete vault", color = MaterialTheme.colorScheme.error)
                 }

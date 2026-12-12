@@ -109,8 +109,8 @@ internal fun AuthScreen(
                     "Updating from an older Red Moon? Enter your old master password here once; you'll then get a recovery key that replaces it.",
                     style = MaterialTheme.typography.bodySmall,
                 )
-                Primary("Unlock vault", !v.busy && secret.isNotBlank()) {
-                    v.unlockWithRecoveryKey(secret.trim(), biometricEnabled) { secret = "" }
+                Primary("Unlock vault", !v.busy && secret.isNotEmpty()) {
+                    v.unlockWithRecoveryKey(secret, biometricEnabled) { secret = "" }
                 }
                 if (biometricEnabled)
                     OutlinedButton(

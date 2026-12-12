@@ -199,3 +199,19 @@ fn deleting_requires_fingerprint_key_or_recovery_key() {
     )));
     assert!(!path.exists());
 }
+#[test]
+fn master_password_with_surrounding_spaces_matches_exactly() {
+    let d = tempfile::tempdir().unwrap();
+    let path = d.path().join("vault.rm");
+    let padded = "  padded old master passphrase  ";
+    let mut legacy = red_moon_core::vault::VaultService::open(path.clone()).unwrap();
+    legacy
+        .create(&secrecy::SecretString::new(padded.into()))
+        .unwrap();
+    drop(legacy);
+    let mut b = Bridge::open(path).unwrap();
+    let trimmed = json!({"action":"unlock","recovery_key":padded.trim()});
+    assert!(b.request(&trimmed.to_string(), 0)["error"].is_string());
+    let exact = json!({"action":"unlock","recovery_key":padded});
+    assert_eq!(b.request(&exact.to_string(), 1)["ok"]["legacy"], true);
+}
